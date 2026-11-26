@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.32.15
+
+### Added
+- External llama-server configuration
+- Added more logs for internal llama-server startup and health checks
+
 ## 1.32.14
 
 ### Added

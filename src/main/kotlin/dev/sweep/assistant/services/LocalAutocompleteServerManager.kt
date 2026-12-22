@@ -23,6 +23,20 @@ import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.time.Duration
 
+/** Outcome of a [LocalAutocompleteServerManager.startServerInTerminal] attempt. */
+enum class TerminalStartResult {
+    /** The server was already healthy; nothing was started. */
+    ALREADY_HEALTHY,
+    /** An external server is configured; no internal server can be started. */
+    EXTERNAL_SERVER,
+    /** A previous start is still inside its cooldown window. */
+    START_IN_FLIGHT,
+    /** The llama-server command could not be resolved (binary or model missing). */
+    COMMAND_UNRESOLVED,
+    /** The start command was scheduled into the terminal tab. */
+    STARTED,
+}
+
 @Service(Service.Level.APP)
 class LocalAutocompleteServerManager : Disposable {
     companion object {
@@ -158,11 +172,15 @@ class LocalAutocompleteServerManager : Disposable {
                 val wasHealthy = lastKnownHealthy
                 val healthy = isServerHealthy()
                 if (wasHealthy && !healthy) {
-                    logger.warn("Local autocomplete terminal server became unhealthy")
-                    showNotification(
-                        "Local autocomplete server stopped. Check the Vulcan Sweep Server terminal tab.",
-                        NotificationType.WARNING,
-                    )
+                    val settings = SweepSettings.getInstance()
+                    val serverType = if (settings.serverType == "external") "External" else "Internal"
+                    logger.warn("$serverType autocomplete server became unhealthy")
+                    val message = if (settings.serverType == "external") {
+                        "External autocomplete server is not reachable. Check your external server configuration."
+                    } else {
+                        "Internal autocomplete server stopped. Check the Vulcan Sweep Server terminal tab."
+                    }
+                    showNotification(message, NotificationType.WARNING)
                 }
                 delay(HEALTH_CHECK_INTERVAL_MS)
             }
@@ -176,7 +194,14 @@ class LocalAutocompleteServerManager : Disposable {
             DEFAULT_PORT
         }
 
-    fun getServerUrl(): String = "http://localhost:${getPort()}"
+    fun getServerUrl(): String {
+        val settings = SweepSettings.getInstance()
+        return if (settings.serverType == "external") {
+            "http://${settings.externalServerHost}:${settings.externalServerPort}"
+        } else {
+            "http://localhost:${getPort()}"
+        }
+    }
 
     fun isServerHealthy(timeoutMs: Long = HEALTH_CHECK_TIMEOUT_MS): Boolean {
         if (timeoutMs <= 0) return false
@@ -564,25 +589,56 @@ class LocalAutocompleteServerManager : Disposable {
      */
 
     /**
+     * Atomically claims the terminal-start cooldown window so that at most one
+     * start command can be typed into the tab at a time (a second command would
+     * land inside the running llama-server process). Claimed only when a start
+     * is actually going to happen; released when no command can be built so a
+     * failed resolution does not block the next user retry.
+     */
+    @Synchronized
+    private fun beginTerminalStart(): Boolean {
+        val now = System.currentTimeMillis()
+        if (now < terminalStartInFlightUntil) return false
+        terminalStartInFlightUntil = now + TERMINAL_START_COOLDOWN_MS
+        return true
+    }
+
+    /**
      * Starts the local autocomplete server in a visible IDE terminal tab.
      * If the server is already healthy, does nothing.
+     * Returns the outcome so callers can log why the server did or did not start.
      */
-    fun startServerInTerminal(project: Project) {
+    fun startServerInTerminal(project: Project): TerminalStartResult {
+        val settings = SweepSettings.getInstance()
+        logger.info(
+            "startServerInTerminal: serverType=${settings.serverType}, url=${getServerUrl()}, " +
+                "inFlightCooldown=${System.currentTimeMillis() < terminalStartInFlightUntil}",
+        )
+
+        if (settings.serverType == "external") {
+            logger.info("Skipping internal server start because external server is configured")
+            return TerminalStartResult.EXTERNAL_SERVER
+        }
+
         if (isServerHealthy()) {
             logger.info("Local autocomplete server is already running")
-            return
+            return TerminalStartResult.ALREADY_HEALTHY
         }
 
-        // Guard against concurrent starts (IDE startup + status bar click): a second
-        // command typed into the tab would land inside the running llama-server process.
-        val now = System.currentTimeMillis()
-        if (now < terminalStartInFlightUntil) {
+        if (!beginTerminalStart()) {
             logger.info("Terminal server start already in flight; skipping duplicate start")
-            return
+            return TerminalStartResult.START_IN_FLIGHT
         }
-        terminalStartInFlightUntil = now + TERMINAL_START_COOLDOWN_MS
 
-        val command = getServerCommand(project)?.let(::addExitStatusNotice) ?: return
+        val command = getServerCommand(project)?.let(::addExitStatusNotice)
+        if (command == null) {
+            // Nothing was started, so release the cooldown: the next retry must
+            // not be blocked for a full cooldown window just because resolving
+            // the command failed (e.g. llama-server or model not installed yet).
+            terminalStartInFlightUntil = 0L
+            logger.warn("llama-server command could not be resolved; no start attempted")
+            return TerminalStartResult.COMMAND_UNRESOLVED
+        }
 
         if (!firstStartNoticeShown) {
             firstStartNoticeShown = true
@@ -592,55 +648,85 @@ class LocalAutocompleteServerManager : Disposable {
             )
         }
 
+        logger.info("Scheduled terminal start (cooldown ${TERMINAL_START_COOLDOWN_MS}ms): $command")
+
         ApplicationManager.getApplication().invokeLater {
             try {
                 val toolWindow = ToolWindowManager.getInstance(project)
-                    .getToolWindow(TerminalToolWindowFactory.TOOL_WINDOW_ID) ?: return@invokeLater
+                    .getToolWindow(TerminalToolWindowFactory.TOOL_WINDOW_ID)
+                if (toolWindow == null) {
+                    logger.warn("Terminal tool window is not available; server start command was NOT sent")
+                    showNotification(
+                        "Failed to start the local autocomplete server: the Terminal tool window is not available.",
+                        NotificationType.ERROR,
+                    )
+                    return@invokeLater
+                }
 
                 // Make the terminal visible so the user can watch the install/start output
                 toolWindow.show()
 
                 // Reuse existing terminal tab if one exists, otherwise create a new one
                 val existingContent = toolWindow.contentManager.findContent(TERMINAL_TAB_NAME)
-                val widget = if (existingContent != null) {
-                    TerminalToolWindowManager.findWidgetByContent(existingContent)
-                } else {
-                    null
-                }
+                val widget = existingContent?.let { TerminalToolWindowManager.findWidgetByContent(it) }
 
                 if (widget == null) {
                     val workDir = project.basePath ?: System.getProperty("user.home")
+                    logger.info("Creating terminal tab '$TERMINAL_TAB_NAME' in $workDir")
                     TerminalToolWindowManager
                         .getInstance(project)
                         .createShellWidget(workDir, TERMINAL_TAB_NAME, true, true)
+                } else {
+                    logger.info(
+                        "Reusing existing terminal tab '$TERMINAL_TAB_NAME' (tty ready: ${widget.ttyConnector != null})",
+                    )
                 }
 
                 // Wait for the terminal shell/TTY to finish initializing before sending the command.
                 ApplicationManager.getApplication().executeOnPooledThread {
                     var attempts = 0
+                    var widgetReady = false
                     while (attempts++ < 20) {
                         Thread.sleep(500)
-                        val readyWidget = toolWindow.contentManager.findContent(TERMINAL_TAB_NAME)?.let {
-                            TerminalToolWindowManager.findWidgetByContent(it)
-                        } ?: continue
-                        if (readyWidget is ShellTerminalWidget || readyWidget.ttyConnector != null) {
+                        val readyWidget = toolWindow.contentManager.findContent(TERMINAL_TAB_NAME)
+                            ?.let { TerminalToolWindowManager.findWidgetByContent(it) }
+                        if (readyWidget != null && (readyWidget is ShellTerminalWidget || readyWidget.ttyConnector != null)) {
+                            widgetReady = true
+                            val shellWidget = readyWidget as? ShellTerminalWidget
+                            val viaExecuteCommand = shellWidget != null
                             ApplicationManager.getApplication().invokeLater {
                                 try {
-                                    val shellWidget = readyWidget as? ShellTerminalWidget
-                                    if (shellWidget != null) {
-                                        shellWidget.executeCommand(command)
+                                    if (viaExecuteCommand) {
+                                        shellWidget?.executeCommand(command)
                                     } else {
                                         readyWidget.ttyConnector?.write(command + "\n")
                                     }
+                                    logger.info(
+                                        "Server start command sent to terminal via " +
+                                            "${if (viaExecuteCommand) "executeCommand" else "ttyConnector"}",
+                                    )
                                 } catch (e: Throwable) {
                                     logger.warn("Failed to send command to terminal widget", e)
+                                    showNotification(
+                                        "Failed to send the server start command to the terminal: ${e.message}",
+                                        NotificationType.ERROR,
+                                    )
                                 }
                             }
                             break
                         }
+                        if (attempts % 4 == 0) {
+                            logger.trace("Terminal TTY not ready yet (attempt $attempts of 20); waiting 500ms")
+                        }
+                    }
+                    if (!widgetReady) {
+                        logger.warn("Terminal TTY never became ready within 10s; the server start command was NOT sent")
+                        showNotification(
+                            "The Terminal tab did not become ready in time, so the local autocomplete server was not started. Check the Terminal tab and retry.",
+                            NotificationType.ERROR,
+                        )
                     }
                 }
-                logger.info("Started local autocomplete server in terminal: $command")
             } catch (e: Exception) {
                 logger.warn("Failed to start local autocomplete server in terminal: ${e.message}")
                 showNotification(
@@ -649,6 +735,7 @@ class LocalAutocompleteServerManager : Disposable {
                 )
             }
         }
+        return TerminalStartResult.STARTED
     }
 
     private fun showNotification(

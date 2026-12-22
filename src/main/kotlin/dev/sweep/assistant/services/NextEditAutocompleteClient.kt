@@ -36,17 +36,30 @@ class NextEditAutocompleteClient(
         shouldAbort: () -> Boolean = { false },
     ): NextEditAutocompleteResponse? {
         if (shouldAbort() || !SweepSettings.getInstance().nextEditPredictionFlagOn) return null
+        val settings = SweepSettings.getInstance()
         val serverManager = LocalAutocompleteServerManager.getInstance()
         val remainingMs = if (request.deadline_nanos == 0L) 3000L else ((request.deadline_nanos - System.nanoTime()) / 1_000_000).coerceAtLeast(0)
         if (remainingMs == 0L) return null
+        
+        val isExternalServer = settings.serverType == "external"
         val serverHealthy = serverManager.recentServerHealth() ?: serverManager.isServerHealthy(remainingMs)
+
         if (shouldAbort()) return null
         if (!serverHealthy) {
-            logger.info("Local llama-server not healthy on request — starting in terminal")
-            serverManager.startServerInTerminal(project)
-            // Server takes several seconds to load; skip this autocomplete request rather
-            // than block. Subsequent requests will succeed once the server is up.
-            return null
+            if (!isExternalServer) {
+                logger.info("Internal llama-server not healthy on request — starting in terminal")
+                serverManager.startServerInTerminal(project)
+                // Server takes several seconds to load; skip this autocomplete request rather
+                // than block. Subsequent requests will succeed once the server is up.
+                return null
+            } else {
+                // For external servers that are not healthy, log the issue but don't try to start
+                // an internal server. The user will need to fix their external server configuration.
+                logger.warn("External llama-server not reachable at ${settings.externalServerHost}:${settings.externalServerPort}")
+                // Still proceed with the request - it will fail at the HTTP level but we want
+                // to preserve the existing behavior of returning null for failed requests
+                return null
+            }
         }
         val engine = getOrCreateNativeEngine()
 
@@ -120,10 +133,16 @@ class NextEditAutocompleteClient(
 
     @Synchronized
     private fun getOrCreateNativeEngine(): dev.sweep.assistant.autocomplete.edit.engine.NextEditAutocompleteEngine {
-        val port = SweepSettings.getInstance().autocompleteLocalPort
+        val settings = SweepSettings.getInstance()
+        val serverUrl = if (settings.serverType == "external") {
+            "http://${settings.externalServerHost}:${settings.externalServerPort}"
+        } else {
+            "http://localhost:${settings.autocompleteLocalPort}"
+        }
+        val port = settings.autocompleteLocalPort
         nativeEngine?.let { if (nativePort == port) return it else it.cancelInFlightRequests() }
         val client = dev.sweep.assistant.autocomplete.edit.engine.LlamaServerClient(
-            baseUrl = "http://localhost:$port",
+            baseUrl = serverUrl,
         )
         val engine = dev.sweep.assistant.autocomplete.edit.engine.NextEditAutocompleteEngine(client)
         nativePort = port

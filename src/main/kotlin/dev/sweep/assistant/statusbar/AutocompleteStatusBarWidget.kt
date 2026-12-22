@@ -8,6 +8,7 @@ import com.intellij.openapi.ui.popup.PopupStep
 import com.intellij.openapi.ui.popup.util.BaseListPopupStep
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.IconLoader
+import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.wm.StatusBar
 import com.intellij.openapi.wm.StatusBarWidget
 import com.intellij.openapi.wm.WindowManager
@@ -38,6 +39,13 @@ class AutocompleteStatusBarWidget(
     companion object {
         const val ID = "SweepAutocompleteStatus"
         private const val CHECK_INTERVAL_MS = 10_000L
+        // After a "Retry connection" click, poll the server health every
+        // RETRY_HEALTH_POLL_MS for up to RETRY_HEALTH_POLLS * RETRY_HEALTH_POLL_MS
+        // (the terminal start is asynchronous: tab setup, TTY readiness and
+        // llama-server model load can each take several seconds).
+        private const val RETRY_HEALTH_POLL_MS = 2_000L
+        private const val RETRY_HEALTH_POLLS = 45
+        private val logger = Logger.getInstance(AutocompleteStatusBarWidget::class.java)
     }
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -187,11 +195,46 @@ class AutocompleteStatusBarWidget(
         }
 
         if (settings.nextEditPredictionFlagOn) {
+            val menuEntry = if (settings.serverType == "external") "Retry connection to external server" else "Retry connection to internal server"
             items.add(
-                MenuItem("Retry connection to local server") {
+                MenuItem(menuEntry) {
                     scope.launch {
-                        LocalAutocompleteServerManager.getInstance().startServerInTerminal(project)
-                        isAlive = LocalAutocompleteServerManager.getInstance().isServerHealthy()
+                        val manager = LocalAutocompleteServerManager.getInstance()
+                        logger.info(
+                            "Retry connection action triggered for serverType=${settings.serverType} " +
+                                "url=${manager.getServerUrl()}",
+                        )
+                        if (settings.serverType == "external") {
+                            logger.info("Probing external server health...")
+                            isAlive = manager.isServerHealthy()
+                            logger.info("External server health check result: isAlive=$isAlive")
+                        } else {
+                            val result = manager.startServerInTerminal(project)
+                            logger.info("startServerInTerminal result: $result")
+                            // The terminal start is asynchronous (tab creation, TTY
+                            // readiness, llama-server model load), so a single health
+                            // check right after the call would almost always read
+                            // "unhealthy". Poll until the server comes up or the
+                            // window elapses, updating the widget after each poll so
+                            // the click produces visible feedback.
+                            val startedAt = System.currentTimeMillis()
+                            var poll = 0
+                            while (!isAlive && poll++ < RETRY_HEALTH_POLLS) {
+                                delay(RETRY_HEALTH_POLL_MS)
+                                isAlive = manager.isServerHealthy()
+                                logger.info(
+                                    "Post-retry health poll #$poll: isAlive=$isAlive " +
+                                        "after ${System.currentTimeMillis() - startedAt}ms",
+                                )
+                                updateWidget()
+                            }
+                            if (!isAlive) {
+                                logger.warn(
+                                    "Server still unhealthy ${System.currentTimeMillis() - startedAt}ms " +
+                                        "after retry (start result: $result); the 10s background poll will keep trying",
+                                )
+                            }
+                        }
                         updateWidget()
                     }
                 },
@@ -199,6 +242,7 @@ class AutocompleteStatusBarWidget(
 
             items.add(
                 MenuItem("Restart terminal server") {
+                    logger.info("Restart terminal server action triggered")
                     LocalAutocompleteServerManager.getInstance().restartServerInTerminal(project)
                     isAlive = false
                     updateWidget()
@@ -218,10 +262,14 @@ class AutocompleteStatusBarWidget(
             override fun isSelectable(value: MenuItem): Boolean = value.action != null
 
             override fun onChosen(selectedValue: MenuItem, finalChoice: Boolean): PopupStep<*>? {
-                if (finalChoice) {
-                    selectedValue.action?.invoke()
+                return if (finalChoice) {
+                    // Defer the action until after the popup is disposed — running it
+                    // directly here (e.g. showing the settings dialog) triggers
+                    // "Showing dialogs in PopupStep.onChosen can result in focus issues".
+                    doFinalStep { selectedValue.action?.invoke() }
+                } else {
+                    PopupStep.FINAL_CHOICE
                 }
-                return PopupStep.FINAL_CHOICE
             }
         }
 

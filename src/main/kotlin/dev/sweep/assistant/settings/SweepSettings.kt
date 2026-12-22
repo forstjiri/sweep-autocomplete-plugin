@@ -30,6 +30,12 @@ class SweepSettings : PersistentStateComponent<SweepSettings> {
         // KV context size (-c) passed to llama-server; 0 omits the flag.
         private const val DEFAULT_LLAMA_CONTEXT_SIZE = 8192
 
+        // Server type: "internal" (llama-server runs locally) or "external" (connect to a remote llama-server)
+        private const val DEFAULT_SERVER_TYPE = "internal"
+
+        // Default external server port
+        private const val DEFAULT_EXTERNAL_SERVER_PORT = 8080
+
         fun getInstance(): SweepSettings = ApplicationManager.getApplication().getService(SweepSettings::class.java)
     }
 
@@ -132,6 +138,35 @@ class SweepSettings : PersistentStateComponent<SweepSettings> {
         set(value) {
             field = value.coerceIn(0, 131072)
         }
+
+    /**
+     * Server type: "internal" for running llama-server locally (plugin-managed),
+     * "external" for connecting to an already-running llama-server instance.
+     */
+    var serverType: String = DEFAULT_SERVER_TYPE
+        set(value) {
+            field = when (value) {
+                "internal", "external" -> value
+                // Legacy values from earlier builds of this feature
+                "local" -> "internal"
+                "remote" -> "external"
+                else -> DEFAULT_SERVER_TYPE
+            }
+        }
+
+    /**
+     * Hostname for the external llama-server (used when serverType is "external").
+     */
+    var externalServerHost: String = ""
+
+    /**
+     * Port for the external llama-server (used when serverType is "external").
+     */
+    var externalServerPort: Int = DEFAULT_EXTERNAL_SERVER_PORT
+        set(value) {
+            field = value.coerceIn(1, 65535)
+        }
+
     /**
      * File-name patterns (globs) excluded from autocomplete suggestions.
      */
